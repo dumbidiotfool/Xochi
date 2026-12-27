@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/correspondenceadg-cmyk/Xochi/guardian"
+	"github.com/indelibleedifice/Xochi/guardian"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 

@@ -1,4 +1,4 @@
-module github.com/correspondenceadg-cmyk/Xochi
+module github.com/indelibleedifice/Xochi
 
 go 1.26.11
 
