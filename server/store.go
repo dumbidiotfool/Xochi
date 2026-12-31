@@ -5,7 +5,7 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/correspondenceadg-cmyk/Xochi/guardian"
+	"github.com/indelibleedifice/Xochi/guardian"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -15,7 +15,7 @@ type Trip struct {
 	Contacts            []string
 	Message             string
 	HasLoc              bool
-	Lat, Lon            float64
+	Lat, Lon            *float64
 	LocAt               int64
 	Notified            bool
 	LastAlertAt         int64
@@ -92,7 +92,7 @@ func (s *MemStore) Prune(ctx context.Context, now int64) error {
 	for _, t := range s.m {
 		if t.ClosedAt > 0 && t.ClosedAt < now-86400 {
 			t.HasLoc = false
-			t.Lat, t.Lon = 0, 0
+			t.Lat, t.Lon = nil, nil
 			t.LocAt = 0
 		}
 	}
