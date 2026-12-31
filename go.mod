@@ -1,8 +1,7 @@
-module github.com/correspondenceadg-cmyk/Xochi
+module github.com/indelibleedifice/Xochi
 
-go 1.26.11
+go 1.26.12
 
-toolchain go1.26.11
 require github.com/jackc/pgx/v5 v5.11.0
 
 require (

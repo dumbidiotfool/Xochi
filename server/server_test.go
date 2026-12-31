@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/correspondenceadg-cmyk/Xochi/guardian"
+	"github.com/indelibleedifice/Xochi/guardian"
 )
 
 type fakeNotifier struct {
