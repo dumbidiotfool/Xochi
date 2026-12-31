@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/correspondenceadg-cmyk/Xochi/migrations"
+	"github.com/indelibleedifice/Xochi/migrations"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
