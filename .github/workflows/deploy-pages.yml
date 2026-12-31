@@ -2,11 +2,11 @@ name: Deploy to GitHub Pages
 on:
   push:
     branches: [main]
-    paths: ['web/**']
 permissions:
   contents: read
   pages: write
   id-token: write
+  actions: read
 jobs:
   deploy:
     environment:
@@ -24,4 +24,4 @@ jobs:
         with:
           path: 'web/dist'
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
