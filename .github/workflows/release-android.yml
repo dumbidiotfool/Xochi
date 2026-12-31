@@ -2,24 +2,23 @@ name: Release Android APK
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags:
       - 'v*'
-
 permissions:
   contents: write
-
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools build-tools;34.0.0 platforms;android-34'
           log-accepted-android-sdk-licenses: false
@@ -47,8 +46,18 @@ jobs:
           cd android
           gradle assembleRelease
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
         with:
-          files: android/app/build/outputs/apk/release/app-release.apk
-          fail_on_unmatched_files: true
+          name: Xochi-Release
+          path: android/app/build/outputs/apk/release/app-release.apk
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create ${{ github.ref_name }} \
+            android/app/build/outputs/apk/release/app-release.apk \
+            --title "Xochi ${{ github.ref_name }}" \
+            --generate-notes
