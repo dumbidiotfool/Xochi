@@ -5,7 +5,7 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/correspondenceadg-cmyk/Xochi/guardian"
+	"github.com/indelibleedifice/Xochi/guardian"
 )
 
 var ErrNotFound = errors.New("not found")
