@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/correspondenceadg-cmyk/Xochi/server"
+	"github.com/indelibleedifice/Xochi/server"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
