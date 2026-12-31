@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/correspondenceadg-cmyk/Xochi/guardian"
+	"github.com/indelibleedifice/Xochi/guardian"
 )
 
 type Server struct {
@@ -41,12 +41,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/interval/{id}/ping", s.ping)
 	mux.HandleFunc("GET /v1/interval/{id}/status", s.status)
 	mux.HandleFunc("POST /v1/tick", s.tick)
-	mux.HandleFunc("POST /v1/test-alert", s.testAlert)
-	mux.HandleFunc("GET /v1/contact/verify/{token}", s.verify)
-	mux.HandleFunc("POST /v1/contact/ack/{token}", s.ack)
-	mux.HandleFunc("GET /v1/contact/revoke/{token}", s.revoke)
+	mux.HandleFunc("GET /v1/contact/verify/{token}", s.verifyPage)
+	mux.HandleFunc("POST /v1/contact/verify/{token}", s.verifyAction)
+	mux.HandleFunc("GET /v1/contact/ack/{token}", s.ack)
+	mux.HandleFunc("GET /v1/contact/revoke/{token}", s.revokePage)
+	mux.HandleFunc("POST /v1/contact/revoke/{token}", s.revokeAction)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, 200, map[string]any{"status": "ok", "last_tick_at": s.lastTick.Load()})
+		notifierType := "log"
+		if _, ok := s.Notifier.(BrevoNotifier); ok {
+			notifierType = "brevo"
+		}
+		writeJSON(w, 200, map[string]any{"status": "ok", "last_tick_at": s.lastTick.Load(), "notifier": notifierType})
 	})
 	return cors(s.rl.limit(mux))
 }
@@ -98,13 +103,16 @@ func (s *Server) open(w http.ResponseWriter, r *http.Request) {
 	if in.GraceSecs < 0 {
 		in.GraceSecs = 0
 	}
+	if in.GraceSecs == 0 {
+		in.GraceSecs = s.GraceSecs
+	}
 	if len(in.Contacts) < 1 || len(in.Contacts) > 5 {
 		fail(w, errors.New("1-5 contacts required"))
 		return
 	}
 	for _, c := range in.Contacts {
-		if !strings.Contains(c, "@") {
-			fail(w, errors.New("contacts must be email addresses"))
+		if !strings.Contains(c, "@") && !strings.HasPrefix(c, "+") {
+			fail(w, errors.New("contacts must be email addresses or phone numbers (e.g. +15550100)"))
 			return
 		}
 	}
@@ -180,30 +188,18 @@ func (s *Server) safe(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) distress(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var alert *guardian.Alert
-	var contactsToNotify []string
-	var ackTokens []string
+
 	err := s.Store.Update(r.Context(), id, func(t *Trip) error {
-		a, err := t.Distress(s.Now())
-		if err != nil {
-			return err
-		}
-		alert = a
-		t.Notified = true
-		for _, c := range t.Contacts {
-			contactsToNotify = append(contactsToNotify, c)
-			ackTokens = append(ackTokens, newID())
-		}
-		return nil
+		_, err := t.Distress(s.Now())
+		return err
 	})
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	for i, c := range contactsToNotify {
-		s.Store.SetAckToken(r.Context(), id, c, ackTokens[i])
-		s.deliver(r.Context(), id, c, ackTokens[i], *alert)
-	}
+
+	s.processTrip(id)
+
 	slog.Warn("trip_distress", "trip", id[:8])
 	writeJSON(w, 200, map[string]any{"state": guardian.Distress})
 }
@@ -214,13 +210,14 @@ func (s *Server) ping(w http.ResponseWriter, r *http.Request) {
 		fail(w, errors.New("bad coordinates"))
 		return
 	}
+	lat, lon := in.Lat, in.Lon
 	var st guardian.State
 	var exp int64
 	err := s.Store.Update(r.Context(), r.PathValue("id"), func(t *Trip) error {
 		if t.State.Closed() {
 			return guardian.ErrClosed
 		}
-		t.HasLoc, t.Lat, t.Lon, t.LocAt = true, in.Lat, in.Lon, s.Now()
+		t.HasLoc, t.Lat, t.Lon, t.LocAt = true, &lat, &lon, s.Now()
 		st, exp = t.State, t.ExpiresAt
 		return nil
 	})
@@ -254,65 +251,97 @@ func (s *Server) tick(w http.ResponseWriter, r *http.Request) {
 
 	processed, alerts := 0, 0
 	for _, id := range s.Store.Pending(r.Context()) {
-		var alert *guardian.Alert
-		var contactToNotify string
-		var ackToken string
-
-		err := s.Store.Update(r.Context(), id, func(t *Trip) error {
-			if !t.State.Closed() {
-				alert = t.Tick(s.Now())
-			} else if !t.Notified {
-				if t.NextContactPriority <= len(t.Contacts) && (t.LastAlertAt == 0 || s.Now()-t.LastAlertAt >= 300) {
-					contactToNotify = t.Contacts[t.NextContactPriority-1]
-					ackToken = newID()
-
-					t.LastAlertAt = s.Now()
-					t.NextContactPriority++
-					if t.NextContactPriority > len(t.Contacts) {
-						t.Notified = true
-					}
-
-					if alert == nil {
-						alert = &guardian.Alert{Kind: t.State, At: t.ClosedAt}
-					}
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			continue
+		if s.processTrip(id) {
+			alerts++
 		}
 		processed++
-		if alert != nil && contactToNotify != "" {
-			alerts++
-			s.Store.SetAckToken(r.Context(), id, contactToNotify, ackToken)
-			err := s.deliver(r.Context(), id, contactToNotify, ackToken, *alert)
-			if err != nil {
-				s.Store.Update(r.Context(), id, func(t *Trip) error {
-					if t.LastAlertAt == s.Now() {
-						t.LastAlertAt = 0
-						t.NextContactPriority--
-					}
-					return nil
-				})
-			}
-		}
 	}
 	writeJSON(w, 200, map[string]any{"processed": processed, "alerts": alerts, "at": s.Now()})
 }
 
-func (s *Server) testAlert(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Email string }
-	if err := decode(w, r, &in); err != nil || !strings.Contains(in.Email, "@") {
-		fail(w, errors.New("valid email required"))
-		return
+func (s *Server) processTrip(id string) bool {
+	now := s.Now()
+	var alert *guardian.Alert
+	var contactToNotify string
+	var ackToken string
+
+	err := s.Store.Update(context.Background(), id, func(t *Trip) error {
+		if t.Notified {
+			return nil
+		}
+
+		if !t.State.Closed() {
+			alert = t.Tick(now)
+			if alert == nil {
+				return nil
+			}
+		} else {
+			alert = &guardian.Alert{Kind: t.State, At: t.ClosedAt}
+		}
+
+		if t.NextContactPriority < 1 {
+			t.NextContactPriority = 1
+		}
+
+		for t.NextContactPriority <= len(t.Contacts) {
+			candidate := t.Contacts[t.NextContactPriority-1]
+			verified, _ := s.Store.GetConsent(context.Background(), candidate)
+			if verified {
+				break
+			}
+			t.NextContactPriority++
+		}
+
+		if t.NextContactPriority > len(t.Contacts) {
+			t.Notified = true
+			return nil
+		}
+
+		if t.LastAlertAt != 0 && now-t.LastAlertAt < 300 {
+			return nil
+		}
+
+		contactToNotify = t.Contacts[t.NextContactPriority-1]
+		ackToken = newID()
+		t.LastAlertAt = now
+		t.NextContactPriority++
+		if t.NextContactPriority > len(t.Contacts) {
+			t.Notified = true
+		}
+		return nil
+	})
+	if err != nil {
+		return false
 	}
-	t := Trip{Interval: guardian.Interval{ID: "test1234"}}
-	if err := s.Notifier.SendAlert(t, in.Email, "test-token"); err != nil {
-		fail(w, err)
-		return
+
+	if alert == nil || contactToNotify == "" {
+		return false
 	}
-	writeJSON(w, 200, map[string]string{"status": "sent"})
+
+	if err := s.Store.SetAckToken(context.Background(), id, contactToNotify, ackToken); err != nil {
+		s.rollbackAlert(id, now)
+		return false
+	}
+
+	if err := s.deliver(context.Background(), id, contactToNotify, ackToken, *alert); err != nil {
+		s.rollbackAlert(id, now)
+		return false
+	}
+
+	return true
+}
+
+func (s *Server) rollbackAlert(id string, now int64) {
+	_ = s.Store.Update(context.Background(), id, func(t *Trip) error {
+		if t.LastAlertAt == now {
+			t.LastAlertAt = 0
+			if t.NextContactPriority > 1 {
+				t.NextContactPriority--
+			}
+			t.Notified = false
+		}
+		return nil
+	})
 }
 
 func (s *Server) deliver(ctx context.Context, id, contact, ackToken string, a guardian.Alert) error {
@@ -346,6 +375,57 @@ func (s *Server) ack(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	hash := sha256.Sum256([]byte(token))
+	err := s.Store.RevokeConsent(r.Context(), hex.EncodeToString(hash[:]))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Write([]byte("revoked"))
+}
+
+func (s *Server) verifyPage(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html")
+	w.Write([]byte(`<html><body style="background:#0f172a;color:#fff;font-family:sans-serif;text-align:center;padding:50px;"><h2>Verify Contact</h2><form method="POST"><button style="padding:10px 20px;font-size:16px;background:#38bdf8;border:none;border-radius:5px;cursor:pointer;">Click to Verify</button></form></body></html>`))
+}
+
+func (s *Server) verifyAction(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	hash := sha256.Sum256([]byte(token))
+	err := s.Store.VerifyConsent(r.Context(), hex.EncodeToString(hash[:]))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Write([]byte("verified"))
+}
+
+func (s *Server) ackPage(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	_ = token
+	w.Header().Set("Content-Type", "text/html")
+	w.Write([]byte(`<html><body style="background:#0f172a;color:#fff;font-family:sans-serif;text-align:center;padding:50px;"><h2>Acknowledge Alert</h2><form method="POST"><button style="padding:10px 20px;font-size:16px;background:#10b981;color:#fff;border:none;border-radius:5px;cursor:pointer;">Acknowledge</button></form></body></html>`))
+}
+
+func (s *Server) ackAction(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	err := s.Store.Ack(r.Context(), token)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	w.Write([]byte("acknowledged"))
+}
+
+func (s *Server) revokePage(w http.ResponseWriter, r *http.Request) {
+	token := r.PathValue("token")
+	_ = token
+	w.Header().Set("Content-Type", "text/html")
+	w.Write([]byte(`<html><body style="background:#0f172a;color:#fff;font-family:sans-serif;text-align:center;padding:50px;"><h2>Revoke Consent</h2><form method="POST"><button style="padding:10px 20px;font-size:16px;background:#ef4444;border:none;border-radius:5px;cursor:pointer;">Revoke</button></form></body></html>`))
+}
+
+func (s *Server) revokeAction(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	hash := sha256.Sum256([]byte(token))
 	err := s.Store.RevokeConsent(r.Context(), hex.EncodeToString(hash[:]))

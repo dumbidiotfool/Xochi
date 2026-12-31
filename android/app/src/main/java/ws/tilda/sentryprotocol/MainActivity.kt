@@ -1,3 +1,4 @@
+
 package ws.tilda.sentryprotocol
 
 import android.Manifest
@@ -64,8 +65,21 @@ class MainActivity : ComponentActivity() {
     private var tripId by mutableStateOf("")
     private var expiresAt by mutableStateOf(0L)
     private var graceSecs by mutableStateOf(0)
-    private var isStarting by mutableStateOf(false) // Global loading state
-    private val client = OkHttpClient()
+    private var isStarting by mutableStateOf(false)
+    private var alertMessage by mutableStateOf<String?>(null)
+    private var volumeDownCount = 0
+    private var lastVolumeDownTime = 0L
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+        .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+        .addInterceptor { chain ->
+            val request = chain.request().newBuilder()
+                .header("User-Agent", "Mozilla/5.0 (Android) Xochi/1.0")
+                .build()
+            chain.proceed(request)
+        }
+        .build()
     private val API_BASE = "https://xochiquetzal.de.deplexo.com"
 
     private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
@@ -112,8 +126,44 @@ class MainActivity : ComponentActivity() {
                     onDistress = { triggerDistress() },
                     onPanic = { triggerPanic() }
                 )
+                if (alertMessage != null) {
+                    AlertDialog(
+                        onDismissRequest = { alertMessage = null },
+                        title = { Text("Notice") },
+                        text = { Text(alertMessage!!) },
+                        confirmButton = {
+                            TextButton(onClick = {
+                                alertMessage = null
+                                if (tripId.isNotEmpty()) {
+                                    getSharedPreferences("xochi_prefs", Context.MODE_PRIVATE).edit().remove("active_trip_id").remove("active_trip_expires_at").remove("active_trip_grace").apply()
+                                    tripId = ""
+                                    expiresAt = 0L
+                                }
+                            }) { Text("OK") }
+                        }
+                    )
+                }
             }
         }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.action == android.view.KeyEvent.ACTION_DOWN) {
+                val now = System.currentTimeMillis()
+                if (now - lastVolumeDownTime > 1500) {
+                    volumeDownCount = 0
+                }
+                volumeDownCount++
+                lastVolumeDownTime = now
+                if (volumeDownCount >= 5) {
+                    volumeDownCount = 0
+                    triggerPanic()
+                }
+            }
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     // Logic
@@ -127,30 +177,38 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun vibrate() {
-        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val vibratorManager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-            vibratorManager.defaultVibrator
-        } else {
-            @Suppress("DEPRECATION")
-            getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-        }
-        vibrator.vibrate(android.os.VibrationEffect.createOneShot(100, android.os.VibrationEffect.DEFAULT_AMPLITUDE))
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vibratorManager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vibratorManager.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            }
+            vibrator.vibrate(android.os.VibrationEffect.createOneShot(100, android.os.VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (e: Exception) { }
     }
 
     private fun startTrip(minutes: Int) {
         val prefs = getSharedPreferences("xochi_prefs", Context.MODE_PRIVATE)
-        val email = prefs.getString("contact_email", "emergency@example.com") ?: "emergency@example.com"
-        val grace = prefs.getInt("grace_period", 0)
+        val contactInput = prefs.getString("contact_input", "emergency@example.com") ?: "emergency@example.com"
+        val contactsList = contactInput.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        val contactsJson = contactsList.joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
+        val grace = prefs.getInt("grace_period", 60)
         
         isStarting = true
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val json = """{"window_minutes":$minutes,"grace_secs":$grace,"contacts":["$email"],"message":"Android Walk"}"""
+                val json = """{"window_minutes":$minutes,"grace_secs":$grace,"contacts":$contactsJson,"message":"Android Walk"}"""
                 val body = json.toRequestBody("application/json".toMediaType())
                 val req = Request.Builder().url("$API_BASE/v1/interval").post(body).build()
                 val res = client.newCall(req).execute()
-                val obj = JSONObject(res.body?.string() ?: "")
+                val responseBody = res.body?.string() ?: ""
+                if (!res.isSuccessful || responseBody.trimStart().startsWith("<")) {
+                    throw Exception("HTTP ${res.code}: ${responseBody.take(150)}")
+                }
+                val obj = JSONObject(responseBody)
                 val newId = obj.getString("id")
                 val newExp = obj.getLong("expires_at")
 
@@ -160,9 +218,13 @@ class MainActivity : ComponentActivity() {
                     .putInt("active_trip_grace", grace)
                     .apply()
 
-                val intent = Intent(this@MainActivity, TrackingService::class.java)
-                intent.putExtra("TRIP_ID", newId)
-                ContextCompat.startForegroundService(this@MainActivity, intent)
+                val hasPerm = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
+                              ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.ACCESS_COARSE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                if (hasPerm) {
+                    val intent = Intent(this@MainActivity, TrackingService::class.java)
+                    intent.putExtra("TRIP_ID", newId)
+                    ContextCompat.startForegroundService(this@MainActivity, intent)
+                }
 
                 runOnUiThread {
                     tripId = newId
@@ -170,9 +232,9 @@ class MainActivity : ComponentActivity() {
                     graceSecs = grace
                     vibrate()
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 runOnUiThread { 
-                    Toast.makeText(this@MainActivity, "Error: ${e.message}", Toast.LENGTH_LONG).show() 
+                    alertMessage = "Error: ${e.message ?: e.toString()}"
                     android.util.Log.e("XochiNetwork", "Connection failed", e)
                 }
             } finally {
@@ -189,35 +251,42 @@ class MainActivity : ComponentActivity() {
                 val body = json.toRequestBody("application/json".toMediaType())
                 val req = Request.Builder().url("$API_BASE/v1/interval/$tripId/extend").post(body).build()
                 val res = client.newCall(req).execute()
-                val obj = JSONObject(res.body?.string() ?: "")
+                val responseBody = res.body?.string() ?: ""
+                if (!res.isSuccessful || responseBody.trimStart().startsWith("<")) {
+                    throw Exception("HTTP ${res.code}: ${responseBody.take(150)}")
+                }
+                val obj = JSONObject(responseBody)
                 val newExp = obj.getLong("expires_at")
                 prefs.edit().putLong("active_trip_expires_at", newExp).apply()
                 runOnUiThread { expiresAt = newExp; vibrate() }
-            } catch (e: Exception) { }
+            } catch (e: Throwable) { 
+                runOnUiThread { alertMessage = "Extend Failed: ${e.message}" }
+            }
         }
     }
 
     private fun closeTrip(action: String) {
-        val prefs = getSharedPreferences("xochi_prefs", Context.MODE_PRIVATE)
+        stopService(Intent(this, TrackingService::class.java))
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val req = Request.Builder()
                     .url("$API_BASE/v1/interval/$tripId/$action")
                     .post("{}".toRequestBody("application/json".toMediaType()))
                     .build()
-                client.newCall(req).execute()
-            } catch (e: Exception) { }
-            prefs.edit().remove("active_trip_id").remove("active_trip_expires_at").remove("active_trip_grace").apply()
-            runOnUiThread {
-                tripId = ""
-                expiresAt = 0L
+                val res = client.newCall(req).execute()
+                if (!res.isSuccessful) {
+                    throw Exception("HTTP ${res.code}: ${res.body?.string()}")
+                }
+                runOnUiThread { alertMessage = if (action == "safe") "Marked Safe" else "Distress Sent!" }
+            } catch (e: Throwable) {
+                runOnUiThread { alertMessage = "Action Failed: ${e.message}" }
             }
         }
     }
 
     private fun triggerDistress() {
-        val prefs = getSharedPreferences("xochi_prefs", Context.MODE_PRIVATE)
         val currentId = tripId
+        stopService(Intent(this, TrackingService::class.java))
         CoroutineScope(Dispatchers.IO).launch {
             if (currentId.isNotEmpty()) {
                 try {
@@ -225,28 +294,34 @@ class MainActivity : ComponentActivity() {
                         .url("$API_BASE/v1/interval/$currentId/distress")
                         .post("{}".toRequestBody("application/json".toMediaType()))
                         .build()
-                    client.newCall(req).execute()
-                } catch (e: Exception) { }
-            }
-            prefs.edit().remove("active_trip_id").remove("active_trip_expires_at").remove("active_trip_grace").apply()
-            runOnUiThread {
-                tripId = ""
-                expiresAt = 0L
+                    val res = client.newCall(req).execute()
+                    if (!res.isSuccessful) {
+                        throw Exception("HTTP ${res.code}: ${res.body?.string()}")
+                    }
+                    runOnUiThread { alertMessage = "Distress Sent!" }
+                } catch (e: Throwable) {
+                    runOnUiThread { alertMessage = "Distress Failed: ${e.message}" }
+                }
+            } else {
+                runOnUiThread { alertMessage = "No active trip found." }
             }
         }
     }
 
     private fun triggerPanic() {
+        stopService(Intent(this, TrackingService::class.java))
         val prefs = getSharedPreferences("xochi_prefs", Context.MODE_PRIVATE)
         val currentId = tripId
-        val email = prefs.getString("contact_email", "emergency@example.com") ?: "emergency@example.com"
+        val contactInput = prefs.getString("contact_input", "emergency@example.com") ?: "emergency@example.com"
+        val contactsList = contactInput.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        val contactsJson = contactsList.joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val targetId = if (currentId.isNotEmpty()) {
                     currentId
                 } else {
-                    val json = """{"window_minutes":1,"grace_secs":0,"contacts":["$email"],"message":"Panic trigger"}"""
+                    val json = """{"window_minutes":1,"grace_secs":0,"contacts":$contactsJson,"message":"Panic trigger"}"""
                     val body = json.toRequestBody("application/json".toMediaType())
                     val req = Request.Builder().url("$API_BASE/v1/interval").post(body).build()
                     val res = client.newCall(req).execute()
@@ -364,7 +439,7 @@ fun HomeScreen(isStarting: Boolean, onStartTrip: (Int) -> Unit, onOpenSettings: 
             Text("Xochi", color = Color.White, fontSize = 36.sp, fontFamily = customFont)
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                "A trip-scoped safety check-in. Set a timer for your walk.",
+                "A personal safety app for anyone with somewhere to be but no one to meet when they get there.",
                 color = Color(0xFF94A3B8),
                 fontSize = 14.sp,
                 textAlign = TextAlign.Center,
@@ -464,7 +539,8 @@ fun ActiveTripScreen(tripId: String, expiresAt: Long, graceSecs: Int, onSafe: ()
             val enableAction = prefs.getBoolean("enable_notification_action", true)
 
             val builder = NotificationCompat.Builder(context, "xochi_alerts")
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setLargeIcon(android.graphics.drawable.Icon.createWithResource(context, R.drawable.logo))
                 .setContentTitle("Time Lapsed")
                 .setContentText("Your walking timer has ended. Tap \"I'm Safe\" or a distress signal will be sent.")
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -486,7 +562,7 @@ fun ActiveTripScreen(tripId: String, expiresAt: Long, graceSecs: Int, onSafe: ()
     val infiniteTransition = rememberInfiniteTransition(label = "alarm")
     val alarmColor by infiniteTransition.animateColor(
         initialValue = Color(0xFF0F172A),
-        targetValue = Color(0xFF7F1D1D),
+        targetValue = Color(0xFFFF0000),
         animationSpec = infiniteRepeatable(
             animation = tween(500, easing = LinearEasing),
             repeatMode = RepeatMode.Reverse
@@ -496,26 +572,32 @@ fun ActiveTripScreen(tripId: String, expiresAt: Long, graceSecs: Int, onSafe: ()
 
     val displayMins = (Math.max(0L, remaining) / 60).toInt()
     val displaySecs = (Math.max(0L, remaining) % 60).toInt()
+    
+    val graceLeft = graceSecs.toLong() - Math.abs(remaining)
+    val gMins = (Math.max(0L, graceLeft) / 60).toInt()
+    val gSecs = (Math.max(0L, graceLeft) % 60).toInt()
 
     Column(
-        modifier = Modifier.fillMaxSize().background(if (inGrace && !alerted) alarmColor else Color(0xFF0F172A)).padding(24.dp),
+        modifier = Modifier.fillMaxSize().background(if (alerted) alarmColor else Color(0xFF0F172A)).padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         when {
             alerted -> {
-                Text("ALERT SENT", color = Color(0xFFEF4444), fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                Text("ALERT SENT", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(16.dp))
-                Text("Your contacts have been notified with your last location.", color = Color(0xFF94A3B8), textAlign = TextAlign.Center)
+                Text("Your contacts have been notified.", color = Color.White, textAlign = TextAlign.Center)
                 Spacer(modifier = Modifier.height(32.dp))
                 Button(onClick = onSafe, modifier = Modifier.fillMaxWidth().height(56.dp), shape = RoundedCornerShape(8.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B))) {
                     Text("Return Home", color = Color.White, fontSize = 18.sp)
                 }
             }
             inGrace -> {
-                Text("TIME LAPSED", color = Color(0xFFEF4444), fontSize = 32.sp, fontWeight = FontWeight.Bold)
+                Text("WARNING", color = Color(0xFFFF0000), fontSize = 32.sp, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("GRACE PERIOD ACTIVE", color = Color(0xFFFF0000), fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Spacer(modifier = Modifier.height(16.dp))
-                Text("Tap \"I'm Safe\" or a distress signal will be sent.", color = Color.White, textAlign = TextAlign.Center)
+                Text("${gMins.toString().padStart(2, '0')}:${gSecs.toString().padStart(2, '0')}", color = Color.White, fontSize = 64.sp, fontWeight = FontWeight.Light, fontFamily = FontFamily.Monospace)
                 Spacer(modifier = Modifier.height(32.dp))
                 Button(onClick = onSafe, modifier = Modifier.fillMaxWidth().height(64.dp), shape = RoundedCornerShape(8.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))) {
                     Text("I'm Safe", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -570,11 +652,10 @@ fun ActiveTripScreen(tripId: String, expiresAt: Long, graceSecs: Int, onSafe: ()
 fun SettingsScreen(prefs: android.content.SharedPreferences, onClose: () -> Unit) {
     val context = LocalContext.current
     var tapWindowStr by remember { mutableStateOf(prefs.getInt("tap_window", 1500).toString()) }
-    var contactEmail by remember { mutableStateOf(prefs.getString("contact_email", "emergency@example.com") ?: "") }
-    var gracePeriodStr by remember { mutableStateOf(prefs.getInt("grace_period", 0).toString()) }
-    var coverPin by remember { mutableStateOf(prefs.getString("cover_mode_pin", "1234") ?: "1234") }
+    var contactInput by remember { mutableStateOf(prefs.getString("contact_input", "emergency@example.com") ?: "") }
+    var gracePeriodStr by remember { mutableStateOf(prefs.getInt("grace_period", 60).toString()) }
+    var coverPin by remember { mutableStateOf(prefs.getString("cover_mode_pin", "") ?: "") }
     
-    // New state for Auth Type
     var authType by remember { mutableStateOf(prefs.getString("cover_mode_auth", "pin") ?: "pin") }
     var dropdownExpanded by remember { mutableStateOf(false) }
 
@@ -588,11 +669,11 @@ fun SettingsScreen(prefs: android.content.SharedPreferences, onClose: () -> Unit
         }
         Spacer(modifier = Modifier.height(16.dp))
 
-        Text("Emergency Contact Email", color = Color.White, modifier = Modifier.fillMaxWidth(), fontSize = 14.sp)
+        Text("Emergency Contacts (comma separated)", color = Color.White, modifier = Modifier.fillMaxWidth(), fontSize = 14.sp)
         Spacer(modifier = Modifier.height(4.dp))
         OutlinedTextField(
-            value = contactEmail,
-            onValueChange = { contactEmail = it; prefs.edit().putString("contact_email", it).apply() },
+            value = contactInput,
+            onValueChange = { contactInput = it; prefs.edit().putString("contact_input", it).apply() },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
             colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = Color(0xFF38BDF8), unfocusedBorderColor = Color(0xFF1E293B), focusedTextColor = Color.White, unfocusedTextColor = Color.White)
@@ -603,9 +684,12 @@ fun SettingsScreen(prefs: android.content.SharedPreferences, onClose: () -> Unit
             onClick = {
                 CoroutineScope(Dispatchers.IO).launch {
                     try {
-                        val json = """{"email":"$contactEmail"}"""
+                        val firstEmail = contactInput.split(",").firstOrNull { it.contains("@") }?.trim() ?: "emergency@example.com"
+                        val json = """{"email":"$firstEmail"}"""
                         val body = json.toRequestBody("application/json".toMediaType())
-                        val req = Request.Builder().url("https://xochiquetzal.de.deplexo.com/v1/test-alert").post(body).build()
+                        val req = Request.Builder().url("https://xochiquetzal.de.deplexo.com/v1/test-alert")
+                            .header("User-Agent", "Mozilla/5.0 (Android) Xochi/1.0")
+                            .post(body).build()
                         OkHttpClient().newCall(req).execute()
                         CoroutineScope(Dispatchers.Main).launch {
                             Toast.makeText(context, "Test alert sent", Toast.LENGTH_LONG).show()
@@ -708,7 +792,7 @@ fun SettingsScreen(prefs: android.content.SharedPreferences, onClose: () -> Unit
         Spacer(modifier = Modifier.height(16.dp))
         Button(
             onClick = {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/correspondenceadg-cmyk/Xochi/releases/latest"))
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/indelibleedifice/Xochi/releases/latest"))
                 context.startActivity(intent)
             },
             modifier = Modifier.fillMaxWidth(),
@@ -777,11 +861,10 @@ fun TimerCoverScreen(prefs: android.content.SharedPreferences, onTripleTap: () -
                                 if (intent != null && activity != null) {
                                     biometricLauncher.launch(intent)
                                 } else {
-                                    // Fallback if no system pin/pattern is set
                                     showPinDialog = true
                                 }
                             }
-                            else -> showPinDialog = true // "pin"
+                            else -> showPinDialog = true
                         }
                     }
                 },
@@ -849,7 +932,7 @@ fun TimerCoverScreen(prefs: android.content.SharedPreferences, onTripleTap: () -
     }
 
     if (showPinDialog) {
-        val savedPin = prefs.getString("cover_mode_pin", "1234") ?: "1234"
+        val savedPin = prefs.getString("cover_mode_pin", "") ?: ""
         AlertDialog(
             onDismissRequest = { showPinDialog = false; pinInput = "" },
             title = { Text("Enter PIN") },

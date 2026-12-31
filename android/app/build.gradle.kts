@@ -19,9 +19,9 @@ android {
     defaultConfig {
         applicationId = "ws.tilda.sentryprotocol"
         minSdk = 26
-        targetSdk = 34
-        versionCode = 904
-        versionName = "0.9.4"
+        targetSdk = 35
+        versionCode = 10007
+        versionName = "1.0.7"
     }
 
     signingConfigs {

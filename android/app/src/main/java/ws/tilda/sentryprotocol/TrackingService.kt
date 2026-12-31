@@ -17,30 +17,47 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 class TrackingService : Service(), LocationListener {
-    private val client = OkHttpClient()
+    private val client = OkHttpClient.Builder()
+        .addInterceptor { chain ->
+            val request = chain.request().newBuilder()
+                .header("User-Agent", "Mozilla/5.0 (Android) Xochi/1.0")
+                .build()
+            chain.proceed(request)
+        }
+        .build()
     private var tripId: String = ""
     private val API_BASE = "https://xochiquetzal.de.deplexo.com"
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        tripId = intent?.getStringExtra("TRIP_ID") ?: return START_NOT_STICKY
-        createNotificationChannel()
-        
-        val notification = Notification.Builder(this, "xochi_channel")
-            .setContentTitle("Timer Active")
-            .setContentText("Tracking safety window...")
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .build()
+        try {
+            tripId = intent?.getStringExtra("TRIP_ID") ?: return START_NOT_STICKY
+            createNotificationChannel()
             
-        startForeground(1, notification)
-        startLocationUpdates()
-        return START_STICKY
+            val notification = androidx.core.app.NotificationCompat.Builder(this, "xochi_channel")
+                .setContentTitle("Timer Active")
+                .setContentText("Tracking safety window...")
+                .setSmallIcon(R.drawable.ic_notification)
+                .setPriority(androidx.core.app.NotificationCompat.PRIORITY_LOW)
+                .build()
+                
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(1, notification, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
+            } else {
+                startForeground(1, notification)
+            }
+            startLocationUpdates()
+            return START_STICKY
+        } catch (e: Throwable) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
     }
 
     private fun startLocationUpdates() {
-        val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         try {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
             lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 60000L, 10f, this)
-        } catch (e: SecurityException) { }
+        } catch (e: Exception) { }
     }
 
     override fun onLocationChanged(location: Location) {

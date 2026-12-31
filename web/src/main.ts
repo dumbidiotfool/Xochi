@@ -1,11 +1,13 @@
+import { renderCover } from './cover';
+
 const API_BASE = 'https://xochiquetzal.de.deplexo.com';
 
 let state = { id: '', expiresAt: 0, graceSecs: 0, timerInterval: 0, notified: false };
 
 const app = document.getElementById('app')!;
 
-const LOGO_SVG = `<img src="/logo.svg" class="logo" alt="Xochi Logo" />`;
-const LOADING_SVG = `<img src="/logo.svg" class="logo loading" alt="Loading" />`;
+const LOGO_SVG = `<img src="./logo.svg" class="logo" alt="Xochi Logo" />`;
+const LOADING_SVG = `<img src="./logo.svg" class="logo loading" alt="Loading" />`;
 
 // Pull to Refresh Setup
 
@@ -104,8 +106,8 @@ function renderBind() {
       </p>
 
       <div class="input-group">
-        <label>Emergency Contact Email</label>
-        <input id="email" type="email" placeholder="contact@example.com" />
+        <label>Emergency Contacts (comma separated)</label>
+        <input id="email" type="text" placeholder="contact@example.com, +15550100" />
       </div>
 
       <div class="input-group">
@@ -119,16 +121,19 @@ function renderBind() {
       </div>
 
       <button id="start" class="btn btn-primary">Start Walk</button>
+      <button id="cover-btn" class="btn btn-secondary" style="margin-top: 1rem; font-size: 0.85rem;">Enter Cover Mode</button>
     </div>
   `;
 
   document.getElementById('start')!.onclick = async () => {
     const btn = document.getElementById('start') as HTMLButtonElement;
-    const email = (document.getElementById('email') as HTMLInputElement).value;
+    const emailInput = (document.getElementById('email') as HTMLInputElement).value;
+    const contacts = emailInput.split(',').map(c => c.trim()).filter(c => c.length > 0);
     const windowMins = parseInt((document.getElementById('window') as HTMLInputElement).value);
     const grace = parseInt((document.getElementById('grace') as HTMLInputElement).value);
     
-    if (!email || !windowMins) return alert("Please fill in required fields");
+    if (contacts.length === 0 || !windowMins) return alert("Please fill in required fields");
+    if (contacts.length > 5) return alert("Maximum 5 contacts allowed");
 
     btn.disabled = true;
     btn.innerHTML = LOADING_SVG;
@@ -137,7 +142,7 @@ function renderBind() {
       const res = await fetch(`${API_BASE}/v1/interval`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ window_minutes: windowMins, grace_secs: grace, contacts: [email], message: "Walking" })
+        body: JSON.stringify({ window_minutes: windowMins, grace_secs: grace, contacts: contacts, message: "Walking" })
       });
       const data = await res.json();
       if (data.id) {
@@ -154,6 +159,10 @@ function renderBind() {
       btn.disabled = false;
       btn.innerHTML = "Start Walk";
     }
+  };
+
+  document.getElementById('cover-btn')!.onclick = () => {
+    renderCover();
   };
 }
 
@@ -261,21 +270,26 @@ function renderActive() {
 async function closeTrip(action: 'safe' | 'distress') {
   clearInterval(state.timerInterval);
   document.body.classList.remove('alarm');
-  await fetch(`${API_BASE}/v1/interval/${state.id}/${action}`, { method: 'POST' });
-  localStorage.clear();
-  
-  app.innerHTML = `
-    <div class="container">
-      ${LOGO_SVG}
-      <h1>${action === 'safe' ? 'Safe & Sound' : 'Help is on the way'}</h1>
+  try {
+    const res = await fetch(`${API_BASE}/v1/interval/${state.id}/${action}`, { method: 'POST' });
+    if (!res.ok) throw new Error(await res.text());
+    localStorage.clear();
+    
+    app.innerHTML = `
+      <div class="container">
+        ${LOGO_SVG}
+        <h1>${action === 'safe' ? 'Safe & Sound' : 'Help is on the way'}</h1>
       <p class="subtitle">
         ${action === 'safe' 
           ? 'Your trip was marked safe. No contacts were alerted.' 
           : 'Your distress signal was sent to your contacts immediately.'}
       </p>
-      <button class="btn btn-secondary" onclick="location.reload()">Return to Home</button>
-    </div>
-  `;
+        <button class="btn btn-secondary" onclick="location.reload()">Return to Home</button>
+      </div>
+    `;
+  } catch (e) {
+    alert(`Action failed: ${e}`);
+  }
 }
 
 // Init
