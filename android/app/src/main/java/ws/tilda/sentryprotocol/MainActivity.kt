@@ -792,7 +792,7 @@ fun SettingsScreen(prefs: android.content.SharedPreferences, onClose: () -> Unit
         Spacer(modifier = Modifier.height(16.dp))
         Button(
             onClick = {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/correspondenceadg-cmyk/Xochi/releases/latest"))
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/indelibleedifice/Xochi/releases/latest"))
                 context.startActivity(intent)
             },
             modifier = Modifier.fillMaxWidth(),
