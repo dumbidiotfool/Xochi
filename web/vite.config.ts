@@ -1,5 +1,6 @@
 import { defineConfig } from 'vite'
 
 export default defineConfig({
-  base: '/Xochi/', // Must match your GitHub repo name
+  // Vercel sets process.env.VERCEL automatically during builds
+  base: process.env.VERCEL ? '/' : '/Xochi/',
 })
