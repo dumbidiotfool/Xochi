@@ -53,10 +53,11 @@ body.alarm {
 }
 
 .logo {
-  width: 120px;
+  width: 90px;
   height: auto;
   margin: 0 auto 1rem auto;
   display: block;
+  flex: none;
 }
 
 .logo.loading {

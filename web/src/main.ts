@@ -6,7 +6,7 @@ let state = { id: '', expiresAt: 0, graceSecs: 0, timerInterval: 0, notified: fa
 
 const app = document.getElementById('app')!;
 
-const LOGO_SVG = `<img src="./logo.svg" class="logo" alt="Xochi Logo" />`;
+const LOGO_SVG = `<img src="./logo.svg" class="logo" alt="Xochi Logo" loading="eager" decoding="async" fetchpriority="high" />`;
 const LOADING_SVG = `<img src="./logo.svg" class="logo loading" alt="Loading" />`;
 
 // Pull to Refresh Setup
