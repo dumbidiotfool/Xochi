@@ -1,4 +1,5 @@
 import { renderCover } from './cover';
+import './eye';
 
 const API_BASE = 'https://xochiquetzal.de.deplexo.com';
 
